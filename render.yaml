@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: elaan-calendar
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22.23.2
+      - key: ANDROID_PACKAGE_ID
+        value: com.elaan.elaancalender2027
+      - key: PLAY_SIGNING_SHA256
+        sync: false

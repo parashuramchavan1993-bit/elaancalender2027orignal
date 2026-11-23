@@ -1,0 +1,6 @@
+{
+  "name": "Elaan Calendar",
+  "description": "Elaan Calendar (Hindi & Urdu 2026–2027) with full-page 24-page monthly front/back editions, Calendar Plus media hub, and real-time social channel updates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
