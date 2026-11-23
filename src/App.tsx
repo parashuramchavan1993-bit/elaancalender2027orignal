@@ -89,6 +89,12 @@ export default function App() {
   >(() => (typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'));
 
   const firstSyncDone = useRef(false);
+  const seenIdsRef = useRef(seenIds);
+  const lastRefreshMsRef = useRef(0);
+
+  useEffect(() => {
+    seenIdsRef.current = seenIds;
+  }, [seenIds]);
 
   // Sync Dark/Light theme on <html>
   useEffect(() => {
@@ -190,12 +196,13 @@ export default function App() {
 
   const refreshFeeds = useCallback(async () => {
     setIsRefreshing(true);
+    lastRefreshMsRef.current = Date.now();
     try {
       const params = new URLSearchParams();
       if (settings.channels.youtubeChannelId.trim()) {
         params.set('youtubeChannelId', settings.channels.youtubeChannelId.trim());
       }
-      const res = await fetch(`/api/feeds?${params.toString()}`);
+      const res = await fetch(`/api/feeds?${params.toString()}`, { cache: 'no-store' });
       if (!res.ok) throw new Error('Feed sync failed');
       const data = (await res.json()) as {
         checkedAt: string;
@@ -207,8 +214,9 @@ export default function App() {
       setLastCheckedAt(data.checkedAt || new Date().toISOString());
 
       if (firstSyncDone.current) {
+        const currentSeen = seenIdsRef.current;
         const brandNew = incoming.filter(
-          (item) => !seenIds.has(item.id) && settings.platformAlerts[item.platform]
+          (item) => !currentSeen.has(item.id) && settings.platformAlerts[item.platform]
         );
         if (brandNew.length > 0) {
           const latest = brandNew[0];
@@ -228,16 +236,34 @@ export default function App() {
   }, [
     settings.channels.youtubeChannelId,
     settings.platformAlerts,
-    seenIds,
     dispatchBrowserNotification,
   ]);
 
-  // Initial sync + polling interval
+  // Initial sync + polling interval + automatic refresh on app resume/reconnect
   useEffect(() => {
     refreshFeeds();
     const intervalMs = Math.max(1, settings.checkIntervalMinutes) * 60 * 1000;
     const timer = setInterval(refreshFeeds, intervalMs);
-    return () => clearInterval(timer);
+
+    const handleResume = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastRefreshMsRef.current > 60_000) {
+        refreshFeeds();
+      }
+    };
+    const handleOnline = () => {
+      refreshFeeds();
+    };
+
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('focus', handleResume);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('focus', handleResume);
+      window.removeEventListener('online', handleOnline);
+    };
   }, [refreshFeeds, settings.checkIntervalMinutes]);
 
   const handleRequestNotificationPermission = async () => {

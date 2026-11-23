@@ -46,8 +46,23 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/\.well-known\//, /^\/assets\/aistudio\//],
+          globIgnores: ['assets/calendar-pages/**'],
+          navigateFallbackDenylist: [/^\/api\//, /^\/\.well-known\//, /^\/assets\/aistudio\//, /^\/assets\/calendar-pages\//],
           runtimeCaching: [
+            {
+              urlPattern: /\/assets\/calendar-pages\/.*\.jpg$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'elaan-calendar-pages-v1',
+                expiration: {
+                  maxEntries: 60,
+                  maxAgeSeconds: 60 * 60 * 24 * 180,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',

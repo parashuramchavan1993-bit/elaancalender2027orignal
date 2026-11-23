@@ -17,7 +17,7 @@ import {
   getHijriDate,
   getLanguageFontClass,
 } from '../data/calendarData';
-import { isValidExternalHttpUrl } from '../data/defaultSettings';
+import { isAndroidWebView, isValidExternalHttpUrl } from '../data/defaultSettings';
 import type {
   AppSettings,
   CalendarLanguage,
@@ -104,13 +104,13 @@ export const CalendarPlusHome: React.FC<CalendarPlusHomeProps> = ({
     {
       platform: 'youtube',
       name: 'YouTube Channel',
-      subtitle: 'Video bulletins & reports',
+      subtitle: '@elaannewslatur · Video bulletins',
       url: settings.channels.youtubeUrl,
     },
     {
       platform: 'facebook',
-      name: 'Facebook Channel',
-      subtitle: 'Community posts & live video',
+      name: 'Facebook Reels',
+      subtitle: 'elaannews1 · Reels & community',
       url: settings.channels.facebookUrl,
     },
     {
@@ -237,7 +237,7 @@ export const CalendarPlusHome: React.FC<CalendarPlusHomeProps> = ({
                 <a
                   key={ch.platform}
                   href={validHref}
-                  target="_blank"
+                  target={isAndroidWebView() ? '_self' : '_blank'}
                   rel="noopener noreferrer"
                   className="group rounded-2xl bg-white dark:bg-[#161D19] border border-stone-200 dark:border-stone-800 p-4 flex items-center justify-between gap-3 hover:border-[#0F5132]/50 dark:hover:border-emerald-600/60 transition-colors min-h-[72px]"
                 >
@@ -433,7 +433,7 @@ export const CalendarPlusHome: React.FC<CalendarPlusHomeProps> = ({
               <div className="pt-2 flex flex-col sm:flex-row gap-2.5">
                 <a
                   href={isValidExternalHttpUrl(selectedItem.url) ? selectedItem.url : 'https://elaannews.com'}
-                  target="_blank"
+                  target={isAndroidWebView() ? '_self' : '_blank'}
                   rel="noopener noreferrer"
                   className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#0F5132] dark:bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#0c4228] dark:hover:bg-emerald-500 transition-colors"
                 >

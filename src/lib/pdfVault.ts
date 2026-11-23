@@ -1,5 +1,4 @@
 import * as pdfjsLib from 'pdfjs-dist';
-import type { PDFDocumentProxy } from 'pdfjs-dist';
 import type { CalendarLanguage, CalendarYear, PdfSlotKey, PdfSlotMeta } from '../types/elaan';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -12,26 +11,30 @@ const DB_VERSION = 1;
 const PAGES_STORE = 'pdf_pages';
 const META_STORE = 'pdf_meta';
 
-export const BUNDLED_PDF_SOURCES: Partial<
-  Record<PdfSlotKey, { url: string; fileName: string; pageCount: number }>
+export const BUNDLED_PRE_RENDERED_PAGES: Partial<
+  Record<PdfSlotKey, { basePath: string; fileName: string; pageCount: number }>
 > = {
   '2027-hi': {
-    url: '/assets/aistudio/pdf_Hindi_b680a754.pdf',
+    basePath: '/assets/calendar-pages/2027-hi',
     fileName: 'Elaan-Hindi-2027-Original.pdf',
     pageCount: 24,
   },
   '2027-ur': {
-    url: '/assets/aistudio/urdu2027_7c92558b.pdf',
+    basePath: '/assets/calendar-pages/2027-ur',
     fileName: 'Elaan-Urdu-2027-Original.pdf',
     pageCount: 24,
   },
 };
 
-const bundledDocPromises = new Map<string, Promise<PDFDocumentProxy>>();
-const activeRenderTasks = new Map<string, Promise<Blob | null>>();
-
 export function makeSlotKey(year: CalendarYear, language: CalendarLanguage): PdfSlotKey {
   return `${year}-${language}`;
+}
+
+function getBundledPageUrl(slot: PdfSlotKey, pageNumber: number): string | null {
+  const source = BUNDLED_PRE_RENDERED_PAGES[slot];
+  if (!source || pageNumber < 1 || pageNumber > source.pageCount) return null;
+  const padded = String(pageNumber).padStart(2, '0');
+  return `${source.basePath}/p${padded}.jpg`;
 }
 
 function openVaultDB(): Promise<IDBDatabase> {
@@ -49,87 +52,6 @@ function openVaultDB(): Promise<IDBDatabase> {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
-}
-
-async function getBundledPdfDocument(url: string): Promise<PDFDocumentProxy> {
-  const existing = bundledDocPromises.get(url);
-  if (existing) return existing;
-
-  const promise = pdfjsLib
-    .getDocument({
-      url,
-      disableAutoFetch: true,
-      disableStream: false,
-    })
-    .promise.catch((err) => {
-      bundledDocPromises.delete(url);
-      throw err;
-    });
-
-  bundledDocPromises.set(url, promise);
-  return promise;
-}
-
-async function renderAndCacheBundledPage(
-  slot: PdfSlotKey,
-  pageNumber: number
-): Promise<Blob | null> {
-  const source = BUNDLED_PDF_SOURCES[slot];
-  if (!source || pageNumber < 1 || pageNumber > source.pageCount) return null;
-
-  const taskKey = `${slot}:p${pageNumber}`;
-  const inFlight = activeRenderTasks.get(taskKey);
-  if (inFlight) return inFlight;
-
-  const task = (async () => {
-    try {
-      const pdf = await getBundledPdfDocument(source.url);
-      if (pageNumber > pdf.numPages) return null;
-
-      const page = await pdf.getPage(pageNumber);
-      const viewport = page.getViewport({ scale: 1.9 });
-      const canvas = document.createElement('canvas');
-      const context = canvas.getContext('2d');
-      if (!context) return null;
-
-      canvas.width = Math.floor(viewport.width);
-      canvas.height = Math.floor(viewport.height);
-
-      await page.render({
-        canvasContext: context,
-        viewport,
-        canvas,
-      }).promise;
-
-      const blob = await new Promise<Blob | null>((resolve) => {
-        canvas.toBlob((b) => resolve(b), 'image/webp', 0.9);
-      });
-
-      if (blob) {
-        try {
-          const db = await openVaultDB();
-          const tx = db.transaction(PAGES_STORE, 'readwrite');
-          tx.objectStore(PAGES_STORE).put(blob, `${slot}:p${pageNumber}`);
-          await new Promise<void>((resolve) => {
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => resolve();
-          });
-          db.close();
-        } catch {
-          // Return rendered blob even if IndexedDB cache write fails
-        }
-      }
-
-      return blob;
-    } catch {
-      return null;
-    } finally {
-      activeRenderTasks.delete(taskKey);
-    }
-  })();
-
-  activeRenderTasks.set(taskKey, task);
-  return task;
 }
 
 export async function getAllPdfSlotMeta(): Promise<Record<PdfSlotKey, PdfSlotMeta | null>> {
@@ -151,7 +73,8 @@ export async function getAllPdfSlotMeta(): Promise<Record<PdfSlotKey, PdfSlotMet
           new Promise<void>((resolve) => {
             const req = store.get(key);
             req.onsuccess = () => {
-              result[key] = (req.result as PdfSlotMeta) || null;
+              const stored = req.result as PdfSlotMeta | undefined;
+              result[key] = stored && !stored.isBundled ? stored : null;
               resolve();
             };
             req.onerror = () => resolve();
@@ -163,16 +86,16 @@ export async function getAllPdfSlotMeta(): Promise<Record<PdfSlotKey, PdfSlotMet
     // IndexedDB unavailable
   }
 
-  // Apply built-in bundled original PDF metadata when no custom override is stored
-  (Object.keys(BUNDLED_PDF_SOURCES) as PdfSlotKey[]).forEach((slotKey) => {
+  // Apply built-in pre-rendered original 2027 edition metadata when no custom override is stored
+  (Object.keys(BUNDLED_PRE_RENDERED_PAGES) as PdfSlotKey[]).forEach((slotKey) => {
     if (!result[slotKey]) {
-      const bundled = BUNDLED_PDF_SOURCES[slotKey];
+      const bundled = BUNDLED_PRE_RENDERED_PAGES[slotKey];
       if (bundled) {
         result[slotKey] = {
           slot: slotKey,
           fileName: bundled.fileName,
           pageCount: bundled.pageCount,
-          uploadedAt: '2026-11-21T00:00:00Z',
+          uploadedAt: '2026-11-23T00:00:00Z',
           isBundled: true,
         };
       }
@@ -186,54 +109,50 @@ export async function getPdfPageImage(
   slot: PdfSlotKey,
   pageNumber: number
 ): Promise<string | null> {
+  // Check if user imported a custom PDF into this slot in IndexedDB
   try {
     const db = await openVaultDB();
-    const tx = db.transaction(PAGES_STORE, 'readonly');
-    const store = tx.objectStore(PAGES_STORE);
-    const cached = await new Promise<Blob | string | null>((resolve) => {
-      const req = store.get(`${slot}:p${pageNumber}`);
-      req.onsuccess = () => resolve((req.result as Blob | string) || null);
-      req.onerror = () => resolve(null);
+    const hasCustomMeta = await new Promise<boolean>((resolve) => {
+      const req = db.transaction(META_STORE, 'readonly').objectStore(META_STORE).get(slot);
+      req.onsuccess = () => {
+        const meta = req.result as PdfSlotMeta | undefined;
+        resolve(!!meta && !meta.isBundled);
+      };
+      req.onerror = () => resolve(false);
     });
-    db.close();
 
-    if (cached) {
-      if (typeof cached === 'string') return cached;
-      return URL.createObjectURL(cached);
+    if (hasCustomMeta || !BUNDLED_PRE_RENDERED_PAGES[slot]) {
+      const cached = await new Promise<Blob | string | null>((resolve) => {
+        const req = db
+          .transaction(PAGES_STORE, 'readonly')
+          .objectStore(PAGES_STORE)
+          .get(`${slot}:p${pageNumber}`);
+        req.onsuccess = () => resolve((req.result as Blob | string) || null);
+        req.onerror = () => resolve(null);
+      });
+      db.close();
+
+      if (cached) {
+        if (typeof cached === 'string') return cached;
+        return URL.createObjectURL(cached);
+      }
+    } else {
+      db.close();
     }
   } catch {
-    // Proceed to bundled fallback if applicable
+    // Fallback cleanly to bundled pre-rendered image below
   }
 
-  if (BUNDLED_PDF_SOURCES[slot]) {
-    const blob = await renderAndCacheBundledPage(slot, pageNumber);
-    if (blob) {
-      return URL.createObjectURL(blob);
-    }
-  }
-
-  return null;
+  // Instant static image delivery for built-in 2027 Hindi & Urdu original editions
+  return getBundledPageUrl(slot, pageNumber);
 }
 
 export function prefetchPdfPage(slot: PdfSlotKey, pageNumber: number): void {
-  if (!BUNDLED_PDF_SOURCES[slot]) return;
-  void (async () => {
-    try {
-      const db = await openVaultDB();
-      const tx = db.transaction(PAGES_STORE, 'readonly');
-      const existing = await new Promise<boolean>((resolve) => {
-        const req = tx.objectStore(PAGES_STORE).getKey(`${slot}:p${pageNumber}`);
-        req.onsuccess = () => resolve(!!req.result);
-        req.onerror = () => resolve(false);
-      });
-      db.close();
-      if (!existing) {
-        await renderAndCacheBundledPage(slot, pageNumber);
-      }
-    } catch {
-      // Ignore background prefetch errors
-    }
-  })();
+  const url = getBundledPageUrl(slot, pageNumber);
+  if (!url || typeof Image === 'undefined') return;
+  const img = new Image();
+  img.decoding = 'async';
+  img.src = url;
 }
 
 export async function clearPdfSlot(slot: PdfSlotKey): Promise<void> {
@@ -283,7 +202,6 @@ export async function importPdfToSlot(
     await page.render({
       canvasContext: context,
       viewport,
-      canvas,
     }).promise;
 
     const blob = await new Promise<Blob>((resolve, reject) => {

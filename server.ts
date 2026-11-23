@@ -71,7 +71,24 @@ function sanitizeOutputUrl(candidate: unknown, fallback: string): string {
   }
 }
 
-async function fetchWithTimeout(url: string, timeoutMs = 6500): Promise<Response> {
+const DEFAULT_YOUTUBE_CHANNEL_ID = 'UCVq9vFWbk1z10mL0oBnHI3g';
+
+function safeIsoDate(raw: unknown, assumeUtcIfNoTz = false): string {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return new Date().toISOString();
+  }
+  const trimmed = raw.trim();
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+  const normalized = assumeUtcIfNoTz && !hasTz ? `${trimmed}Z` : trimmed;
+  const parsed = new Date(normalized);
+  if (Number.isNaN(parsed.getTime())) {
+    const fallback = new Date(trimmed);
+    return Number.isNaN(fallback.getTime()) ? new Date().toISOString() : fallback.toISOString();
+  }
+  return parsed.toISOString();
+}
+
+async function fetchWithTimeout(url: string, timeoutMs = 8000): Promise<Response> {
   if (!isSafeHttpsUrl(url)) {
     throw new Error('Disallowed target URL');
   }
@@ -80,9 +97,11 @@ async function fetchWithTimeout(url: string, timeoutMs = 6500): Promise<Response
   try {
     return await fetch(url, {
       signal: controller.signal,
+      cache: 'no-store',
       headers: {
-        'User-Agent': 'ElaanCalendarApp/2.0 (Feed Poller)',
+        'User-Agent': 'Mozilla/5.0 (compatible; ElaanCalendarBot/2.1; +https://elaannews.com)',
         Accept: 'application/json, application/xml, text/xml, application/rss+xml',
+        'Cache-Control': 'no-cache',
       },
     });
   } finally {
@@ -91,9 +110,9 @@ async function fetchWithTimeout(url: string, timeoutMs = 6500): Promise<Response
 }
 
 async function fetchWebsiteFeed(): Promise<{ items: NormalizedFeedItem[]; live: boolean }> {
-  // Primary: WordPress JSON API for elaannews.com
+  // Primary: WordPress JSON API for elaannews.com (cache-busted by timestamp)
   try {
-    const wpUrl = 'https://elaannews.com/wp-json/wp/v2/posts?per_page=8&_embed=1';
+    const wpUrl = `https://elaannews.com/wp-json/wp/v2/posts?per_page=12&_embed=1`;
     const res = await fetchWithTimeout(wpUrl);
     if (res.ok) {
       const posts = (await res.json()) as Array<{
@@ -114,7 +133,7 @@ async function fetchWebsiteFeed(): Promise<{ items: NormalizedFeedItem[]; live: 
           platform: 'website',
           title: stripHtml(p.title?.rendered ?? 'Elaan News Update'),
           excerpt: stripHtml(p.excerpt?.rendered ?? '').slice(0, 180),
-          publishedAt: p.date_gmt ? new Date(p.date_gmt + 'Z').toISOString() : (p.date ? new Date(p.date).toISOString() : new Date().toISOString()),
+          publishedAt: p.date_gmt ? safeIsoDate(p.date_gmt, true) : safeIsoDate(p.date, false),
           url: sanitizeOutputUrl(p.link, 'https://elaannews.com'),
           thumbnailUrl: p._embedded?.['wp:featuredmedia']?.[0]?.source_url
             ? sanitizeOutputUrl(p._embedded['wp:featuredmedia'][0].source_url, '')
@@ -140,12 +159,12 @@ async function fetchWebsiteFeed(): Promise<{ items: NormalizedFeedItem[]; live: 
       const rawItems = parsed?.rss?.channel?.item;
       const list = Array.isArray(rawItems) ? rawItems : rawItems ? [rawItems] : [];
       if (list.length > 0) {
-        const items: NormalizedFeedItem[] = list.slice(0, 8).map((entry: Record<string, unknown>, idx: number) => ({
+        const items: NormalizedFeedItem[] = list.slice(0, 12).map((entry: Record<string, unknown>, idx: number) => ({
           id: `rss-${String(entry.guid ?? entry.link ?? idx)}`,
           platform: 'website',
           title: stripHtml(String(entry.title ?? 'Elaan News Article')),
           excerpt: stripHtml(String(entry.description ?? '')).slice(0, 180),
-          publishedAt: entry.pubDate ? new Date(String(entry.pubDate)).toISOString() : new Date().toISOString(),
+          publishedAt: safeIsoDate(entry.pubDate, false),
           url: sanitizeOutputUrl(entry.link, 'https://elaannews.com'),
           author: 'Elaan News',
           liveSource: true,
@@ -186,12 +205,12 @@ async function fetchYouTubeFeed(channelId?: string): Promise<{ items: Normalized
         platform: 'youtube',
         title: stripHtml(String(e.title ?? 'Elaan YouTube Bulletin')),
         excerpt: stripHtml(String(mediaGroup?.['media:description'] ?? 'Watch the latest bulletin on Elaan News YouTube channel.')).slice(0, 180),
-        publishedAt: e.published ? new Date(String(e.published)).toISOString() : new Date().toISOString(),
-        url: sanitizeOutputUrl(linkObj?.['@_href'] ?? (videoId ? `https://www.youtube.com/watch?v=${videoId}` : ''), 'https://www.youtube.com/@elaannews'),
+        publishedAt: safeIsoDate(e.published, false),
+        url: sanitizeOutputUrl(linkObj?.['@_href'] ?? (videoId ? `https://www.youtube.com/watch?v=${videoId}` : ''), 'https://www.youtube.com/@elaannewslatur'),
         thumbnailUrl: mediaGroup?.['media:thumbnail']?.['@_url']
           ? sanitizeOutputUrl(mediaGroup['media:thumbnail']['@_url'], '')
           : undefined,
-        author: String(parsed?.feed?.title ?? 'Elaan News YouTube'),
+        author: String(parsed?.feed?.title ?? 'Elaan News Latur'),
         liveSource: true,
       };
     });
@@ -236,9 +255,10 @@ async function startServer() {
   });
 
   app.get('/api/feeds', async (req, res) => {
-    const youtubeChannelId = typeof req.query.youtubeChannelId === 'string'
+    const requestedYt = typeof req.query.youtubeChannelId === 'string'
       ? req.query.youtubeChannelId.trim()
-      : undefined;
+      : '';
+    const youtubeChannelId = requestedYt || DEFAULT_YOUTUBE_CHANNEL_ID;
 
     const [websiteResult, youtubeResult] = await Promise.all([
       fetchWebsiteFeed(),
@@ -249,6 +269,7 @@ async function startServer() {
       (a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime()
     );
 
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
     res.json({
       checkedAt: new Date().toISOString(),
       sources: {

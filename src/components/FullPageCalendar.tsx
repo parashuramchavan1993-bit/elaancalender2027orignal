@@ -57,6 +57,8 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
   const [showIndexDrawer, setShowIndexDrawer] = useState(false);
   const [pdfImageUrl, setPdfImageUrl] = useState<string | null>(null);
   const [isLoadingPdfPage, setIsLoadingPdfPage] = useState(false);
+  const [imageLoadError, setImageLoadError] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
   const [preferDigitalView, setPreferDigitalView] = useState(false);
   const [zoomScale, setZoomScale] = useState(1);
 
@@ -82,16 +84,22 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
       if (!hasUploadedPdfPage) {
         setPdfImageUrl(null);
         setIsLoadingPdfPage(false);
+        setImageLoadError(false);
         return;
       }
+      setImageLoadError(false);
       setIsLoadingPdfPage(true);
       const url = await getPdfPageImage(activeSlotKey, activePageNumber);
       if (cancelled) {
         if (url && url.startsWith('blob:')) URL.revokeObjectURL(url);
         return;
       }
-      revokedUrl = url;
-      setPdfImageUrl(url);
+      const finalUrl =
+        url && retryTick > 0 && !url.startsWith('blob:')
+          ? `${url}?r=${retryTick}`
+          : url;
+      revokedUrl = finalUrl;
+      setPdfImageUrl(finalUrl);
       setIsLoadingPdfPage(false);
 
       const companionPage =
@@ -108,7 +116,7 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
         URL.revokeObjectURL(revokedUrl);
       }
     };
-  }, [activeSlotKey, activePageNumber, hasUploadedPdfPage, activePdfMeta?.pageCount]);
+  }, [activeSlotKey, activePageNumber, hasUploadedPdfPage, activePdfMeta?.pageCount, retryTick]);
 
   useEffect(() => {
     setZoomScale(1);
@@ -373,20 +381,41 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
                 </div>
               </div>
               <div className="flex-1 overflow-auto flex items-start justify-center p-2 sm:p-4 bg-stone-100 dark:bg-[#0B0F0D] min-h-[60dvh]">
-                {isLoadingPdfPage || !pdfImageUrl ? (
+                {isLoadingPdfPage ? (
                   <div className="my-auto py-16 text-center space-y-2">
                     <div className="w-8 h-8 border-2 border-[#0F5132] border-t-transparent rounded-full animate-spin mx-auto" />
                     <p className="text-xs font-medium text-stone-600 dark:text-stone-400">
-                      {isLoadingPdfPage
-                        ? `Rendering original Page ${activePageNumber} of 24...`
-                        : 'Unable to load original PDF page. Switch to Digital View.'}
+                      Loading Page {activePageNumber} of 24...
                     </p>
+                  </div>
+                ) : !pdfImageUrl || imageLoadError ? (
+                  <div className="my-auto py-16 text-center space-y-3">
+                    <p className="text-xs font-medium text-stone-600 dark:text-stone-400">
+                      Could not load Page {activePageNumber}. Check your connection and try again.
+                    </p>
+                    <div className="flex items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setRetryTick((t) => t + 1)}
+                        className="min-h-[40px] px-4 rounded-xl bg-[#0F5132] text-white text-xs font-semibold cursor-pointer"
+                      >
+                        Retry Page
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreferDigitalView(true)}
+                        className="min-h-[40px] px-4 rounded-xl border border-stone-300 dark:border-stone-700 text-xs font-semibold text-stone-700 dark:text-stone-300 cursor-pointer"
+                      >
+                        Digital View
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   <img
                     src={pdfImageUrl}
                     alt={`Elaan Calendar ${year} ${language === 'ur' ? 'Urdu' : 'Hindi'} Page ${activePageNumber}`}
                     draggable={false}
+                    onError={() => setImageLoadError(true)}
                     style={{
                       transform: `scale(${zoomScale})`,
                       transformOrigin: 'top center',

@@ -11,7 +11,7 @@ import {
   RefreshCw,
   Youtube,
 } from 'lucide-react';
-import { isValidExternalHttpUrl } from '../data/defaultSettings';
+import { isAndroidWebView, isValidExternalHttpUrl } from '../data/defaultSettings';
 import type { SocialFeedItem, SocialPlatform } from '../types/elaan';
 
 interface UpdatesCenterProps {
@@ -298,7 +298,7 @@ export const UpdatesCenter: React.FC<UpdatesCenterProps> = ({
 
                   <a
                     href={safeUrl}
-                    target="_blank"
+                    target={isAndroidWebView() ? '_self' : '_blank'}
                     rel="noopener noreferrer"
                     onClick={() => onMarkItemRead(item.id)}
                     aria-label={`Open ${item.title}`}

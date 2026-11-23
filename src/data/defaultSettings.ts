@@ -19,9 +19,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   prayerCity: 'Latur, Maharashtra',
   channels: {
     websiteUrl: 'https://elaannews.com',
-    youtubeUrl: 'https://www.youtube.com/@elaannews',
-    youtubeChannelId: '',
-    facebookUrl: 'https://www.facebook.com/elaannews',
+    youtubeUrl: 'https://www.youtube.com/@elaannewslatur',
+    youtubeChannelId: 'UCVq9vFWbk1z10mL0oBnHI3g',
+    facebookUrl: 'https://www.facebook.com/elaannews1/reels/',
     instagramUrl: 'https://www.instagram.com/elaannews/',
   },
 };
@@ -40,11 +40,11 @@ export const CHANNEL_FALLBACK_ITEMS: SocialFeedItem[] = [
   {
     id: 'elaan-yt-spotlight',
     platform: 'youtube',
-    title: 'Elaan News Video Bulletins & Ground Reports on YouTube',
-    excerpt: 'Watch daily video bulletins, interviews, and special ground reports on the official Elaan News YouTube channel.',
+    title: 'Elaan News Latur — Video Bulletins & Ground Reports on YouTube',
+    excerpt: 'Watch daily video bulletins, interviews, and special ground reports on the official Elaan News Latur YouTube channel.',
     publishedAt: new Date('2026-11-19T14:30:00Z').toISOString(),
-    url: 'https://www.youtube.com/@elaannews',
-    author: 'Elaan News YouTube',
+    url: 'https://www.youtube.com/@elaannewslatur',
+    author: 'Elaan News Latur',
     liveSource: false,
   },
   {
@@ -60,10 +60,10 @@ export const CHANNEL_FALLBACK_ITEMS: SocialFeedItem[] = [
   {
     id: 'elaan-fb-spotlight',
     platform: 'facebook',
-    title: 'Elaan News Facebook Community & Live Video Updates',
-    excerpt: 'Join community discussions, live broadcasts, and civic announcements on the official Elaan Facebook page.',
+    title: 'Elaan News Facebook Reels & Community Broadcasts',
+    excerpt: 'Watch reels, community discussions, and civic announcements on the official Elaan News Facebook page.',
     publishedAt: new Date('2026-11-17T16:45:00Z').toISOString(),
-    url: 'https://www.facebook.com/elaannews',
+    url: 'https://www.facebook.com/elaannews1/reels/',
     author: 'Elaan News Facebook',
     liveSource: false,
   },
@@ -74,6 +74,19 @@ export function loadSettings(): AppSettings {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    const rawChannels = parsed.channels ?? ({} as Partial<AppSettings['channels']>);
+    const migratedYoutubeUrl =
+      !rawChannels.youtubeUrl || rawChannels.youtubeUrl === 'https://www.youtube.com/@elaannews'
+        ? DEFAULT_SETTINGS.channels.youtubeUrl
+        : rawChannels.youtubeUrl;
+    const migratedYoutubeId = rawChannels.youtubeChannelId?.trim()
+      ? rawChannels.youtubeChannelId.trim()
+      : DEFAULT_SETTINGS.channels.youtubeChannelId;
+    const migratedFacebookUrl =
+      !rawChannels.facebookUrl || rawChannels.facebookUrl === 'https://www.facebook.com/elaannews'
+        ? DEFAULT_SETTINGS.channels.facebookUrl
+        : rawChannels.facebookUrl;
+
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
@@ -83,7 +96,10 @@ export function loadSettings(): AppSettings {
       },
       channels: {
         ...DEFAULT_SETTINGS.channels,
-        ...(parsed.channels ?? {}),
+        ...rawChannels,
+        youtubeUrl: migratedYoutubeUrl,
+        youtubeChannelId: migratedYoutubeId,
+        facebookUrl: migratedFacebookUrl,
       },
     };
   } catch {
@@ -106,4 +122,9 @@ export function isValidExternalHttpUrl(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function isAndroidWebView(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /;\s*wv\)/i.test(navigator.userAgent);
 }
