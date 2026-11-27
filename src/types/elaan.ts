@@ -98,3 +98,21 @@ export interface PdfSlotMeta {
   uploadedAt: string;
   isBundled?: boolean;
 }
+
+export type NoteTag = 'personal' | 'ibadat' | 'family' | 'work';
+
+export interface CalendarUserNote {
+  id: string;
+  dateKey: string; // YYYY-MM-DD
+  title: string;
+  tag: NoteTag;
+  createdAt: string;
+}
+
+export interface AdminStatus {
+  requiresSetup: boolean;
+  envConfigured: boolean;
+  authenticated: boolean;
+  expiresAt: number | null;
+}
+

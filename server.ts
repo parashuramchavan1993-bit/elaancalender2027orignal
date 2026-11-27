@@ -1,4 +1,6 @@
+import crypto from 'crypto';
 import express from 'express';
+import type { NextFunction, Request, Response as ExpressResponse } from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
@@ -16,6 +18,11 @@ const ALLOWED_HOSTS = new Set([
   'www.youtube.com',
 ]);
 
+const DEFAULT_YOUTUBE_CHANNEL_ID = 'UCVq9vFWbk1z10mL0oBnHI3g';
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const SESSION_SECRET =
+  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+
 interface NormalizedFeedItem {
   id: string;
   platform: 'website' | 'youtube' | 'facebook' | 'instagram';
@@ -26,6 +33,132 @@ interface NormalizedFeedItem {
   thumbnailUrl?: string;
   author?: string;
   liveSource: boolean;
+}
+
+interface ServerChannelConfig {
+  websiteUrl: string;
+  youtubeUrl: string;
+  youtubeChannelId: string;
+  facebookUrl: string;
+  instagramUrl: string;
+}
+
+// Server-side admin auth state (process.env.ADMIN_PASSWORD always takes precedence)
+let claimedAdminHash: { salt: string; hash: string } | null = null;
+const loginFailures = new Map<string, { count: number; resetAt: number }>();
+
+// Server-side admin-published notices and channel config shared across public visitors
+let serverAdminNotices: NormalizedFeedItem[] = [];
+let serverChannelConfig: ServerChannelConfig = {
+  websiteUrl: 'https://elaannews.com',
+  youtubeUrl: 'https://www.youtube.com/@elaannewslatur',
+  youtubeChannelId: DEFAULT_YOUTUBE_CHANNEL_ID,
+  facebookUrl: 'https://www.facebook.com/elaannews1/reels/',
+  instagramUrl: 'https://www.instagram.com/elaannews/',
+};
+
+function getEnvAdminPassword(): string {
+  return process.env.ADMIN_PASSWORD?.trim() || '';
+}
+
+function isAdminSetupRequired(): boolean {
+  return !getEnvAdminPassword() && !claimedAdminHash;
+}
+
+function constantTimeShaEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function verifyPasswordAgainstStore(candidate: string): boolean {
+  const envPass = getEnvAdminPassword();
+  if (envPass) {
+    return constantTimeShaEqual(candidate, envPass);
+  }
+  if (!claimedAdminHash) return false;
+  const derived = crypto.scryptSync(candidate, claimedAdminHash.salt, 64);
+  const expected = Buffer.from(claimedAdminHash.hash, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function issueAdminToken(): { token: string; expiresAt: number } {
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  const payload = Buffer.from(
+    JSON.stringify({ role: 'admin', exp: expiresAt, nonce: crypto.randomBytes(8).toString('hex') })
+  ).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payload)
+    .digest('base64url');
+  return { token: `${payload}.${sig}`, expiresAt };
+}
+
+function verifyAdminToken(token: string | undefined): { valid: boolean; expiresAt?: number } {
+  if (!token || typeof token !== 'string') return { valid: false };
+  const parts = token.split('.');
+  if (parts.length !== 2) return { valid: false };
+  const [payload, sig] = parts;
+  if (!payload || !sig) return { valid: false };
+
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payload)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return { valid: false };
+  }
+
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      role?: string;
+      exp?: number;
+    };
+    if (decoded.role !== 'admin' || typeof decoded.exp !== 'number' || decoded.exp <= Date.now()) {
+      return { valid: false };
+    }
+    return { valid: true, expiresAt: decoded.exp };
+  } catch {
+    return { valid: false };
+  }
+}
+
+function extractBearerToken(req: Request): string | undefined {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return undefined;
+  return header.slice('Bearer '.length).trim();
+}
+
+function requireAdmin(req: Request, res: ExpressResponse, next: NextFunction): void {
+  const check = verifyAdminToken(extractBearerToken(req));
+  if (!check.valid) {
+    res.status(401).json({ error: 'Admin authentication required.' });
+    return;
+  }
+  next();
+}
+
+function checkRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const rec = loginFailures.get(ip);
+  if (!rec || rec.resetAt <= now) {
+    return true;
+  }
+  return rec.count < 8;
+}
+
+function recordFailedAttempt(ip: string): void {
+  const now = Date.now();
+  const rec = loginFailures.get(ip);
+  if (!rec || rec.resetAt <= now) {
+    loginFailures.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000 });
+  } else {
+    rec.count += 1;
+  }
 }
 
 const xmlParser = new XMLParser({
@@ -61,7 +194,7 @@ function isSafeHttpsUrl(candidate: string): boolean {
 function sanitizeOutputUrl(candidate: unknown, fallback: string): string {
   if (typeof candidate !== 'string') return fallback;
   try {
-    const parsed = new URL(candidate);
+    const parsed = new URL(candidate.trim());
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
       return parsed.toString();
     }
@@ -70,8 +203,6 @@ function sanitizeOutputUrl(candidate: unknown, fallback: string): string {
     return fallback;
   }
 }
-
-const DEFAULT_YOUTUBE_CHANNEL_ID = 'UCVq9vFWbk1z10mL0oBnHI3g';
 
 function safeIsoDate(raw: unknown, assumeUtcIfNoTz = false): string {
   if (typeof raw !== 'string' || !raw.trim()) {
@@ -88,7 +219,7 @@ function safeIsoDate(raw: unknown, assumeUtcIfNoTz = false): string {
   return parsed.toISOString();
 }
 
-async function fetchWithTimeout(url: string, timeoutMs = 8000): Promise<Response> {
+async function fetchWithTimeout(url: string, timeoutMs = 8000): Promise<globalThis.Response> {
   if (!isSafeHttpsUrl(url)) {
     throw new Error('Disallowed target URL');
   }
@@ -110,9 +241,8 @@ async function fetchWithTimeout(url: string, timeoutMs = 8000): Promise<Response
 }
 
 async function fetchWebsiteFeed(): Promise<{ items: NormalizedFeedItem[]; live: boolean }> {
-  // Primary: WordPress JSON API for elaannews.com (cache-busted by timestamp)
   try {
-    const wpUrl = `https://elaannews.com/wp-json/wp/v2/posts?per_page=12&_embed=1`;
+    const wpUrl = 'https://elaannews.com/wp-json/wp/v2/posts?per_page=12&_embed=1';
     const res = await fetchWithTimeout(wpUrl);
     if (res.ok) {
       const posts = (await res.json()) as Array<{
@@ -148,7 +278,6 @@ async function fetchWebsiteFeed(): Promise<{ items: NormalizedFeedItem[]; live: 
     // Fallback to RSS feed below
   }
 
-  // Secondary: WordPress RSS Feed
   try {
     const rssRes = await fetchWithTimeout('https://elaannews.com/feed/');
     if (rssRes.ok) {
@@ -204,7 +333,7 @@ async function fetchYouTubeFeed(channelId?: string): Promise<{ items: Normalized
         id: `yt-${videoId || idx}`,
         platform: 'youtube',
         title: stripHtml(String(e.title ?? 'Elaan YouTube Bulletin')),
-        excerpt: stripHtml(String(mediaGroup?.['media:description'] ?? 'Watch the latest bulletin on Elaan News YouTube channel.')).slice(0, 180),
+        excerpt: stripHtml(String(mediaGroup?.['media:description'] ?? 'Watch the latest bulletin on Elaan News Latur YouTube channel.')).slice(0, 180),
         publishedAt: safeIsoDate(e.published, false),
         url: sanitizeOutputUrl(linkObj?.['@_href'] ?? (videoId ? `https://www.youtube.com/watch?v=${videoId}` : ''), 'https://www.youtube.com/@elaannewslatur'),
         thumbnailUrl: mediaGroup?.['media:thumbnail']?.['@_url']
@@ -233,6 +362,148 @@ async function startServer() {
     res.json({ ok: true, service: 'elaan-calendar-api', timestamp: new Date().toISOString() });
   });
 
+  // Public channel links endpoint (managed only by Admin)
+  app.get('/api/channels', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    res.json({ channels: serverChannelConfig });
+  });
+
+  // Admin authentication endpoints (server-verified Bearer token)
+  app.get('/api/admin/status', (req, res) => {
+    const tokenState = verifyAdminToken(extractBearerToken(req));
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    res.json({
+      requiresSetup: isAdminSetupRequired(),
+      envConfigured: Boolean(getEnvAdminPassword()),
+      authenticated: tokenState.valid,
+      expiresAt: tokenState.expiresAt ?? null,
+    });
+  });
+
+  app.post('/api/admin/setup', (req, res) => {
+    if (!isAdminSetupRequired()) {
+      res.status(403).json({ error: 'Admin password is already configured.' });
+      return;
+    }
+    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+    if (password.length < 8 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+    claimedAdminHash = { salt, hash };
+
+    const session = issueAdminToken();
+    res.status(201).json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+    });
+  });
+
+  app.post('/api/admin/login', (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (!checkRateLimit(clientIp)) {
+      res.status(429).json({ error: 'Too many failed attempts. Please wait 10 minutes.' });
+      return;
+    }
+    if (isAdminSetupRequired()) {
+      res.status(400).json({ error: 'Admin password has not been set up yet.' });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+    if (!password || !verifyPasswordAgainstStore(password)) {
+      recordFailedAttempt(clientIp);
+      res.status(401).json({ error: 'Incorrect admin password.' });
+      return;
+    }
+
+    loginFailures.delete(clientIp);
+    const session = issueAdminToken();
+    res.json({
+      token: session.token,
+      expiresAt: session.expiresAt,
+    });
+  });
+
+  app.post('/api/admin/logout', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  // Protected Admin Channel Update
+  app.put('/api/admin/channels', requireAdmin, (req, res) => {
+    const body = (req.body ?? {}) as Partial<ServerChannelConfig>;
+    const nextYtId = typeof body.youtubeChannelId === 'string' ? body.youtubeChannelId.trim() : '';
+    if (nextYtId && !/^UC[a-zA-Z0-9_-]{20,30}$/.test(nextYtId)) {
+      res.status(400).json({ error: 'Invalid YouTube Channel ID format.' });
+      return;
+    }
+
+    serverChannelConfig = {
+      websiteUrl: sanitizeOutputUrl(body.websiteUrl, serverChannelConfig.websiteUrl),
+      youtubeUrl: sanitizeOutputUrl(body.youtubeUrl, serverChannelConfig.youtubeUrl),
+      youtubeChannelId: nextYtId || DEFAULT_YOUTUBE_CHANNEL_ID,
+      facebookUrl: sanitizeOutputUrl(body.facebookUrl, serverChannelConfig.facebookUrl),
+      instagramUrl: sanitizeOutputUrl(body.instagramUrl, serverChannelConfig.instagramUrl),
+    };
+
+    res.json({ channels: serverChannelConfig });
+  });
+
+  // Protected Admin Broadcast Notice
+  app.post('/api/admin/notices', requireAdmin, (req, res) => {
+    const body = (req.body ?? {}) as {
+      platform?: string;
+      title?: string;
+      excerpt?: string;
+      url?: string;
+    };
+    const allowedPlatforms = new Set(['website', 'youtube', 'facebook', 'instagram']);
+    const platform =
+      typeof body.platform === 'string' && allowedPlatforms.has(body.platform)
+        ? (body.platform as NormalizedFeedItem['platform'])
+        : 'website';
+    const title = typeof body.title === 'string' ? stripHtml(body.title).slice(0, 140) : '';
+    if (title.length < 3) {
+      res.status(400).json({ error: 'Headline must be at least 3 characters.' });
+      return;
+    }
+    const excerpt =
+      typeof body.excerpt === 'string' && body.excerpt.trim()
+        ? stripHtml(body.excerpt).slice(0, 220)
+        : 'New update published on Elaan News official channel.';
+    const fallbackUrl =
+      platform === 'youtube'
+        ? serverChannelConfig.youtubeUrl
+        : platform === 'facebook'
+        ? serverChannelConfig.facebookUrl
+        : platform === 'instagram'
+        ? serverChannelConfig.instagramUrl
+        : serverChannelConfig.websiteUrl;
+
+    const notice: NormalizedFeedItem = {
+      id: `admin-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      platform,
+      title,
+      excerpt,
+      url: sanitizeOutputUrl(body.url, fallbackUrl),
+      publishedAt: new Date().toISOString(),
+      author: 'Elaan Official Notice',
+      liveSource: true,
+    };
+
+    serverAdminNotices = [notice, ...serverAdminNotices].slice(0, 20);
+    res.status(201).json({ notice });
+  });
+
+  app.delete('/api/admin/notices/:id', requireAdmin, (req, res) => {
+    const id = req.params.id;
+    serverAdminNotices = serverAdminNotices.filter((n) => n.id !== id);
+    res.json({ ok: true });
+  });
+
   app.get('/.well-known/assetlinks.json', (_req, res) => {
     const rawPkg = (process.env.ANDROID_PACKAGE_ID || 'com.elaan.elaancalender2027').trim();
     const pkg = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$/.test(rawPkg)
@@ -258,20 +529,21 @@ async function startServer() {
     const requestedYt = typeof req.query.youtubeChannelId === 'string'
       ? req.query.youtubeChannelId.trim()
       : '';
-    const youtubeChannelId = requestedYt || DEFAULT_YOUTUBE_CHANNEL_ID;
+    const youtubeChannelId = requestedYt || serverChannelConfig.youtubeChannelId || DEFAULT_YOUTUBE_CHANNEL_ID;
 
     const [websiteResult, youtubeResult] = await Promise.all([
       fetchWebsiteFeed(),
       fetchYouTubeFeed(youtubeChannelId),
     ]);
 
-    const combined = [...websiteResult.items, ...youtubeResult.items].sort(
+    const combined = [...serverAdminNotices, ...websiteResult.items, ...youtubeResult.items].sort(
       (a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime()
     );
 
     res.setHeader('Cache-Control', 'no-store, max-age=0');
     res.json({
       checkedAt: new Date().toISOString(),
+      channels: serverChannelConfig,
       sources: {
         website: { live: websiteResult.live, count: websiteResult.items.length },
         youtube: { live: youtubeResult.live, count: youtubeResult.items.length },

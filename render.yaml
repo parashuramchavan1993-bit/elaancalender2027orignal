@@ -15,3 +15,8 @@ services:
         value: com.elaan.elaancalender2027
       - key: PLAY_SIGNING_SHA256
         sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+

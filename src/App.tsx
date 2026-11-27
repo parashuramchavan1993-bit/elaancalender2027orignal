@@ -7,17 +7,20 @@ import { SettingsView } from './components/SettingsView';
 import { UpdatesCenter } from './components/UpdatesCenter';
 import {
   CHANNEL_FALLBACK_ITEMS,
-  CUSTOM_ALERTS_STORAGE_KEY,
   DEFAULT_SETTINGS,
   SEEN_FEEDS_STORAGE_KEY,
   loadSettings,
   saveSettings,
 } from './data/defaultSettings';
 import { getAllPdfSlotMeta } from './lib/pdfVault';
+import { loadUserNotes, saveUserNotes } from './lib/userNotes';
 import type {
+  AdminStatus,
   AppSettings,
   AppTab,
   CalendarLanguage,
+  CalendarUserNote,
+  ChannelConfig,
   PdfSlotKey,
   PdfSlotMeta,
   SocialFeedItem,
@@ -43,17 +46,6 @@ function saveSeenIds(ids: Set<string>): void {
   }
 }
 
-function loadCustomNotices(): SocialFeedItem[] {
-  try {
-    const raw = localStorage.getItem(CUSTOM_ALERTS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
 export default function App() {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [activeTab, setActiveTab] = useState<AppTab>(() =>
@@ -66,20 +58,31 @@ export default function App() {
       slot: '2027-hi',
       fileName: 'Elaan-Hindi-2027-Original.pdf',
       pageCount: 24,
-      uploadedAt: '2026-11-22T00:00:00Z',
+      uploadedAt: '2026-11-23T00:00:00Z',
       isBundled: true,
     },
     '2027-ur': {
       slot: '2027-ur',
       fileName: 'Elaan-Urdu-2027-Original.pdf',
       pageCount: 24,
-      uploadedAt: '2026-11-21T00:00:00Z',
+      uploadedAt: '2026-11-23T00:00:00Z',
       isBundled: true,
     },
   });
 
+  // Personal device notes (public user-level feature)
+  const [userNotes, setUserNotes] = useState<CalendarUserNote[]>(() => loadUserNotes());
+
+  // Server-verified Admin session token stored strictly in React memory (never localStorage)
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminStatus, setAdminStatus] = useState<AdminStatus>({
+    requiresSetup: false,
+    envConfigured: false,
+    authenticated: false,
+    expiresAt: null,
+  });
+
   const [liveFeedItems, setLiveFeedItems] = useState<SocialFeedItem[]>([]);
-  const [customNotices, setCustomNotices] = useState<SocialFeedItem[]>(() => loadCustomNotices());
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
   const [seenIds, setSeenIds] = useState<Set<string>>(() => loadSeenIds());
@@ -112,7 +115,6 @@ export default function App() {
     return () => media.removeEventListener('change', applyTheme);
   }, [settings.theme]);
 
-  // Persist settings
   const updateSettings = useCallback((next: AppSettings) => {
     setSettings(next);
     saveSettings(next);
@@ -125,6 +127,30 @@ export default function App() {
     [settings, updateSettings]
   );
 
+  // Sync Admin Status from server
+  const refreshAdminStatus = useCallback(async (tokenOverride?: string | null) => {
+    const activeTok = tokenOverride !== undefined ? tokenOverride : adminToken;
+    try {
+      const res = await fetch('/api/admin/status', {
+        cache: 'no-store',
+        headers: activeTok ? { Authorization: `Bearer ${activeTok}` } : undefined,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as AdminStatus;
+        setAdminStatus(data);
+        if (!data.authenticated && activeTok) {
+          setAdminToken(null);
+        }
+      }
+    } catch {
+      // Offline or unreachable
+    }
+  }, [adminToken]);
+
+  useEffect(() => {
+    refreshAdminStatus();
+  }, [refreshAdminStatus]);
+
   // Load PDF Vault metadata
   const reloadPdfMeta = useCallback(async () => {
     const meta = await getAllPdfSlotMeta();
@@ -135,9 +161,8 @@ export default function App() {
     reloadPdfMeta();
   }, [reloadPdfMeta]);
 
-  // Combined social feed list (custom notices + live server items + fallbacks for unconfigured channels)
   const combinedFeedItems = useMemo(() => {
-    const merged = [...customNotices, ...liveFeedItems];
+    const merged = [...liveFeedItems];
     const hasPlatform = new Set(merged.map((i) => i.platform));
     for (const fallback of CHANNEL_FALLBACK_ITEMS) {
       if (!hasPlatform.has(fallback.platform)) {
@@ -155,7 +180,7 @@ export default function App() {
     return merged.sort(
       (a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime()
     );
-  }, [customNotices, liveFeedItems, settings.channels]);
+  }, [liveFeedItems, settings.channels]);
 
   const unreadIds = useMemo(() => {
     const unread = new Set<string>();
@@ -206,8 +231,17 @@ export default function App() {
       if (!res.ok) throw new Error('Feed sync failed');
       const data = (await res.json()) as {
         checkedAt: string;
+        channels?: ChannelConfig;
         items: SocialFeedItem[];
       };
+
+      if (data.channels) {
+        setSettings((prev) => {
+          const updated = { ...prev, channels: data.channels! };
+          saveSettings(updated);
+          return updated;
+        });
+      }
 
       const incoming = Array.isArray(data.items) ? data.items : [];
       setLiveFeedItems(incoming);
@@ -239,7 +273,6 @@ export default function App() {
     dispatchBrowserNotification,
   ]);
 
-  // Initial sync + polling interval + automatic refresh on app resume/reconnect
   useEffect(() => {
     refreshFeeds();
     const intervalMs = Math.max(1, settings.checkIntervalMinutes) * 60 * 1000;
@@ -298,30 +331,134 @@ export default function App() {
     saveSeenIds(next);
   };
 
-  const handlePublishCustomNotice = (
+  // Admin authentication handlers
+  const handleAdminSetup = async (password: string) => {
+    try {
+      const res = await fetch('/api/admin/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      const data = (await res.json()) as { token?: string; expiresAt?: number; error?: string };
+      if (!res.ok || !data.token) {
+        return { ok: false, error: data.error || 'Setup failed.' };
+      }
+      setAdminToken(data.token);
+      setAdminStatus({
+        requiresSetup: false,
+        envConfigured: false,
+        authenticated: true,
+        expiresAt: data.expiresAt ?? null,
+      });
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error while setting up admin password.' };
+    }
+  };
+
+  const handleAdminLogin = async (password: string) => {
+    try {
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      const data = (await res.json()) as { token?: string; expiresAt?: number; error?: string };
+      if (!res.ok || !data.token) {
+        return { ok: false, error: data.error || 'Invalid password.' };
+      }
+      setAdminToken(data.token);
+      setAdminStatus((prev) => ({
+        ...prev,
+        requiresSetup: false,
+        authenticated: true,
+        expiresAt: data.expiresAt ?? null,
+      }));
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error during login.' };
+    }
+  };
+
+  const handleAdminLogout = async () => {
+    try {
+      await fetch('/api/admin/logout', { method: 'POST' });
+    } catch {
+      // Ignore
+    }
+    setAdminToken(null);
+    setAdminStatus((prev) => ({ ...prev, authenticated: false, expiresAt: null }));
+  };
+
+  const handleSaveAdminChannels = async (channels: ChannelConfig) => {
+    if (!adminToken) return { ok: false, error: 'Admin sign-in required.' };
+    try {
+      const res = await fetch('/api/admin/channels', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify(channels),
+      });
+      const data = (await res.json()) as { channels?: ChannelConfig; error?: string };
+      if (!res.ok || !data.channels) {
+        if (res.status === 401) await handleAdminLogout();
+        return { ok: false, error: data.error || 'Failed to update channels.' };
+      }
+      updateSettings({ ...settings, channels: data.channels });
+      await refreshFeeds();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error while saving channels.' };
+    }
+  };
+
+  const handlePublishCustomNotice = async (
     platform: SocialPlatform,
     title: string,
     excerpt: string,
     url: string
   ) => {
-    const notice: SocialFeedItem = {
-      id: `notice-${Date.now()}`,
-      platform,
-      title,
-      excerpt,
-      url,
-      publishedAt: new Date().toISOString(),
-      author: 'Elaan Channel Alert',
-      liveSource: true,
-    };
-    const next = [notice, ...customNotices];
-    setCustomNotices(next);
+    if (!adminToken) return;
     try {
-      localStorage.setItem(CUSTOM_ALERTS_STORAGE_KEY, JSON.stringify(next));
+      const res = await fetch('/api/admin/notices', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ platform, title, excerpt, url }),
+      });
+      if (res.status === 401) {
+        await handleAdminLogout();
+        return;
+      }
+      if (res.ok) {
+        await refreshFeeds();
+        dispatchBrowserNotification(`Elaan ${platform.toUpperCase()}`, title);
+      }
     } catch {
-      // Ignore storage limits
+      // Ignore offline error
     }
-    dispatchBrowserNotification(`Elaan ${platform.toUpperCase()}`, title);
+  };
+
+  // User-level note handlers
+  const handleAddUserNote = (note: CalendarUserNote) => {
+    const next = [note, ...userNotes];
+    setUserNotes(next);
+    saveUserNotes(next);
+  };
+
+  const handleDeleteUserNote = (id: string) => {
+    const next = userNotes.filter((n) => n.id !== id);
+    setUserNotes(next);
+    saveUserNotes(next);
+  };
+
+  const handleClearUserNotes = () => {
+    setUserNotes([]);
+    saveUserNotes([]);
   };
 
   const navItems: Array<{
@@ -402,7 +539,9 @@ export default function App() {
             onLanguageChange={handleLanguageChange}
             pdfSlotMeta={pdfSlotMeta}
             prayerCity={settings.prayerCity}
-            onOpenCalendarPlus={() => setActiveTab('home')}
+            userNotes={userNotes}
+            onAddUserNote={handleAddUserNote}
+            onDeleteUserNote={handleDeleteUserNote}
           />
         )}
 
@@ -427,6 +566,7 @@ export default function App() {
             isRefreshing={isRefreshing}
             lastCheckedAt={lastCheckedAt}
             notificationPermission={notificationPermission}
+            isAdminAuthenticated={adminStatus.authenticated}
             onRequestNotificationPermission={handleRequestNotificationPermission}
             onRefreshFeeds={refreshFeeds}
             onMarkAllRead={handleMarkAllRead}
@@ -439,7 +579,7 @@ export default function App() {
           <SettingsView
             settings={settings}
             onUpdateSettings={updateSettings}
-            onResetSettings={() => updateSettings(DEFAULT_SETTINGS)}
+            onResetSettings={() => updateSettings({ ...DEFAULT_SETTINGS, channels: settings.channels })}
             pdfSlotMeta={pdfSlotMeta}
             onReloadPdfMeta={reloadPdfMeta}
             notificationPermission={notificationPermission}
@@ -450,6 +590,13 @@ export default function App() {
                 'Notifications are ready for new website, YouTube, Facebook, and Instagram posts.'
               )
             }
+            userNotesCount={userNotes.length}
+            onClearUserNotes={handleClearUserNotes}
+            adminStatus={adminStatus}
+            onAdminLogin={handleAdminLogin}
+            onAdminSetup={handleAdminSetup}
+            onAdminLogout={handleAdminLogout}
+            onSaveAdminChannels={handleSaveAdminChannels}
           />
         )}
       </div>

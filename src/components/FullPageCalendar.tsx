@@ -1,18 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BookOpen,
+  Bookmark,
   Calendar as CalendarIcon,
   ChevronLeft,
   ChevronRight,
-  FlipHorizontal2,
   Grid3X3,
   Lock,
-  Sparkles,
+  Plus,
+  RotateCcw,
+  Search,
+  Share2,
   Sun,
+  Trash2,
   X,
   ZoomIn,
   ZoomOut,
-  RotateCcw,
 } from 'lucide-react';
 import {
   MONTH_NAMES,
@@ -24,10 +26,12 @@ import {
   getMonthGridDays,
 } from '../data/calendarData';
 import { getPdfPageImage, makeSlotKey, prefetchPdfPage } from '../lib/pdfVault';
+import { createUserNote, formatDateKey } from '../lib/userNotes';
 import type {
   CalendarLanguage,
+  CalendarUserNote,
   CalendarYear,
-  PageSide,
+  NoteTag,
   PdfSlotKey,
   PdfSlotMeta,
 } from '../types/elaan';
@@ -37,7 +41,23 @@ interface FullPageCalendarProps {
   onLanguageChange: (lang: CalendarLanguage) => void;
   pdfSlotMeta: Record<PdfSlotKey, PdfSlotMeta | null>;
   prayerCity: string;
-  onOpenCalendarPlus: () => void;
+  userNotes: CalendarUserNote[];
+  onAddUserNote: (note: CalendarUserNote) => void;
+  onDeleteUserNote: (id: string) => void;
+}
+
+const NOTE_TAG_LABELS: Record<NoteTag, { en: string; hi: string; ur: string }> = {
+  personal: { en: 'Personal', hi: 'निजी', ur: 'ذاتی' },
+  ibadat: { en: 'Roza / Ibadat', hi: 'इबादत', ur: 'عبادت' },
+  family: { en: 'Family', hi: 'परिवार', ur: 'خاندان' },
+  work: { en: 'Work', hi: 'कार्य', ur: 'کام' },
+};
+
+function resolveMonthPdfPage(monthIdx: number, meta: PdfSlotMeta | null): number {
+  if (meta && meta.pageCount <= 12) {
+    return monthIdx + 1;
+  }
+  return monthIdx * 2 + 1;
 }
 
 export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
@@ -45,16 +65,27 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
   onLanguageChange,
   pdfSlotMeta,
   prayerCity,
-  onOpenCalendarPlus,
+  userNotes,
+  onAddUserNote,
+  onDeleteUserNote,
 }) => {
   const initialPos = useMemo(() => detectInitialCalendarPosition(new Date()), []);
   const [year, setYear] = useState<CalendarYear>(initialPos.year);
   const [monthIndex, setMonthIndex] = useState<number>(initialPos.monthIndex);
-  const [pageSide, setPageSide] = useState<PageSide>('front');
   const [selectedDay, setSelectedDay] = useState<number | null>(
     initialPos.isCurrentEditionMonth ? initialPos.todayDay : 1
   );
   const [showIndexDrawer, setShowIndexDrawer] = useState(false);
+  const [showSearchModal, setShowSearchModal] = useState(false);
+  const [showNotesModal, setShowNotesModal] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [noteTitle, setNoteTitle] = useState('');
+  const [noteTag, setNoteTag] = useState<NoteTag>('personal');
+  const [noteDay, setNoteDay] = useState<number>(
+    initialPos.isCurrentEditionMonth ? initialPos.todayDay : 1
+  );
+  const [shareFeedback, setShareFeedback] = useState<string | null>(null);
+
   const [pdfImageUrl, setPdfImageUrl] = useState<string | null>(null);
   const [isLoadingPdfPage, setIsLoadingPdfPage] = useState(false);
   const [imageLoadError, setImageLoadError] = useState(false);
@@ -66,9 +97,9 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
   const edition = useMemo(() => getMonthEditionData(year, monthIndex), [year, monthIndex]);
   const gridCells = useMemo(() => getMonthGridDays(year, monthIndex), [year, monthIndex]);
 
-  const activePageNumber = pageSide === 'front' ? edition.frontPageNumber : edition.backPageNumber;
   const activeSlotKey = makeSlotKey(year, language);
   const activePdfMeta = pdfSlotMeta[activeSlotKey];
+  const activePageNumber = resolveMonthPdfPage(monthIndex, activePdfMeta);
   const hasUploadedPdfPage = !!activePdfMeta && activePageNumber <= activePdfMeta.pageCount;
 
   const isTodayInCurrentView =
@@ -76,11 +107,33 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
     monthIndex === initialPos.monthIndex &&
     initialPos.isCurrentEditionMonth;
 
+  const monthNotesMap = useMemo(() => {
+    const map = new Map<number, CalendarUserNote[]>();
+    const prefix = `${year}-${String(monthIndex + 1).padStart(2, '0')}-`;
+    for (const n of userNotes) {
+      if (n.dateKey.startsWith(prefix)) {
+        const dayNum = Number(n.dateKey.slice(prefix.length));
+        if (!Number.isNaN(dayNum)) {
+          const existing = map.get(dayNum) ?? [];
+          existing.push(n);
+          map.set(dayNum, existing);
+        }
+      }
+    }
+    return map;
+  }, [userNotes, year, monthIndex]);
+
+  const todayNoteCount = useMemo(() => {
+    const today = new Date();
+    const key = formatDateKey(today.getFullYear(), today.getMonth(), today.getDate());
+    return userNotes.filter((n) => n.dateKey === key).length;
+  }, [userNotes]);
+
   useEffect(() => {
     let revokedUrl: string | null = null;
     let cancelled = false;
 
-    async function loadPdfPage() {
+    async function loadFrontPage() {
       if (!hasUploadedPdfPage) {
         setPdfImageUrl(null);
         setIsLoadingPdfPage(false);
@@ -102,53 +155,47 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
       setPdfImageUrl(finalUrl);
       setIsLoadingPdfPage(false);
 
-      const companionPage =
-        activePageNumber % 2 === 1 ? activePageNumber + 1 : activePageNumber - 1;
-      if (companionPage >= 1 && companionPage <= (activePdfMeta?.pageCount ?? 24)) {
-        prefetchPdfPage(activeSlotKey, companionPage);
+      // Prefetch adjacent months' front pages for instant January -> February -> March navigation
+      if (monthIndex < 11) {
+        prefetchPdfPage(activeSlotKey, resolveMonthPdfPage(monthIndex + 1, activePdfMeta));
+      }
+      if (monthIndex > 0) {
+        prefetchPdfPage(activeSlotKey, resolveMonthPdfPage(monthIndex - 1, activePdfMeta));
       }
     }
 
-    loadPdfPage();
+    loadFrontPage();
     return () => {
       cancelled = true;
       if (revokedUrl && revokedUrl.startsWith('blob:')) {
         URL.revokeObjectURL(revokedUrl);
       }
     };
-  }, [activeSlotKey, activePageNumber, hasUploadedPdfPage, activePdfMeta?.pageCount, retryTick]);
+  }, [activeSlotKey, activePageNumber, hasUploadedPdfPage, activePdfMeta, monthIndex, retryTick]);
 
   useEffect(() => {
     setZoomScale(1);
-  }, [year, monthIndex, pageSide, language]);
+    setNoteDay(selectedDay ?? 1);
+  }, [year, monthIndex, language, selectedDay]);
 
-  const goToPage = (targetPage: number) => {
-    const clamped = Math.max(1, Math.min(24, targetPage));
-    const mIdx = Math.floor((clamped - 1) / 2);
-    const side: PageSide = clamped % 2 === 1 ? 'front' : 'back';
-    setMonthIndex(mIdx);
-    setPageSide(side);
-    setSelectedDay(null);
-  };
-
-  const handlePrevPage = () => {
-    if (activePageNumber > 1) {
-      goToPage(activePageNumber - 1);
+  const handlePrevMonth = () => {
+    if (monthIndex > 0) {
+      setMonthIndex(monthIndex - 1);
+      setSelectedDay(null);
     } else if (year === 2027) {
       setYear(2026);
       setMonthIndex(11);
-      setPageSide('back');
       setSelectedDay(null);
     }
   };
 
-  const handleNextPage = () => {
-    if (activePageNumber < 24) {
-      goToPage(activePageNumber + 1);
+  const handleNextMonth = () => {
+    if (monthIndex < 11) {
+      setMonthIndex(monthIndex + 1);
+      setSelectedDay(null);
     } else if (year === 2026) {
       setYear(2027);
       setMonthIndex(0);
-      setPageSide('front');
       setSelectedDay(null);
     }
   };
@@ -157,7 +204,6 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
     const fresh = detectInitialCalendarPosition(new Date());
     setYear(fresh.year);
     setMonthIndex(fresh.monthIndex);
-    setPageSide('front');
     setSelectedDay(fresh.isCurrentEditionMonth ? fresh.todayDay : 1);
   };
 
@@ -171,10 +217,89 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
     const dx = e.changedTouches[0].clientX - touchStartX.current;
     touchStartX.current = null;
     if (Math.abs(dx) > 56) {
-      if (dx < 0) handleNextPage();
-      else handlePrevPage();
+      if (dx < 0) handleNextMonth();
+      else handlePrevMonth();
     }
   };
+
+  const handleShareDate = async () => {
+    const targetDay =
+      selectedDay ?? (isTodayInCurrentView ? initialPos.todayDay : 1);
+    const dt = new Date(year, monthIndex, targetDay);
+    const hijri = getHijriDate(dt);
+    const dayObs = edition.observances.filter((o) => o.day === targetDay);
+    const hijriText =
+      language === 'ur'
+        ? `${hijri.day} ${hijri.monthNameUr} ${hijri.year} ہجری`
+        : `${hijri.day} ${hijri.monthNameHi} ${hijri.year} हिजरी`;
+    const obsText =
+      dayObs.length > 0
+        ? ` · ${dayObs.map((o) => (language === 'ur' ? o.titleUr : o.titleHi)).join(', ')}`
+        : '';
+    const shareText = `Elaan Calendar — ${dt.toLocaleDateString('en-IN', {
+      weekday: 'long',
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+    })} (${hijriText})${obsText}`;
+
+    try {
+      if (typeof navigator !== 'undefined' && navigator.share) {
+        await navigator.share({ title: 'Elaan Calendar', text: shareText });
+      } else if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(shareText);
+        setShareFeedback('Date summary copied');
+        setTimeout(() => setShareFeedback(null), 2200);
+      }
+    } catch {
+      // User cancelled share dialog
+    }
+  };
+
+  const handleAddNoteSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!noteTitle.trim()) return;
+    const maxDay = new Date(year, monthIndex + 1, 0).getDate();
+    const clampedDay = Math.max(1, Math.min(maxDay, noteDay));
+    const dateKey = formatDateKey(year, monthIndex, clampedDay);
+    onAddUserNote(createUserNote(dateKey, noteTitle, noteTag));
+    setNoteTitle('');
+  };
+
+  const searchResults = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const results: Array<{
+      year: CalendarYear;
+      monthIndex: number;
+      day: number;
+      titleHi: string;
+      titleUr: string;
+      titleEn: string;
+      monthLabel: string;
+    }> = [];
+
+    for (const yr of [2026, 2027] as CalendarYear[]) {
+      for (let m = 0; m < 12; m++) {
+        const ed = getMonthEditionData(yr, m);
+        const mLabel = `${ed.monthNameEn} ${yr}`;
+        for (const obs of ed.observances) {
+          const hay = `${obs.titleEn} ${obs.titleHi} ${obs.titleUr} ${ed.monthNameEn} ${ed.monthNameHi} ${ed.monthNameUr} ${ed.hijriSpanHi} ${yr}`.toLowerCase();
+          if (!q || hay.includes(q)) {
+            results.push({
+              year: yr,
+              monthIndex: m,
+              day: obs.day,
+              titleHi: obs.titleHi,
+              titleUr: obs.titleUr,
+              titleEn: obs.titleEn,
+              monthLabel: mLabel,
+            });
+          }
+        }
+      }
+    }
+    return results.slice(0, 30);
+  }, [searchQuery]);
 
   const fontClass = getLanguageFontClass(language);
   const isUrdu = language === 'ur';
@@ -183,8 +308,9 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
     const dt = new Date(year, monthIndex, selectedDay);
     const hijri = getHijriDate(dt);
     const obs = edition.observances.filter((o) => o.day === selectedDay);
-    return { dt, hijri, obs };
-  }, [selectedDay, year, monthIndex, edition]);
+    const dayNotes = monthNotesMap.get(selectedDay) ?? [];
+    return { dt, hijri, obs, dayNotes };
+  }, [selectedDay, year, monthIndex, edition, monthNotesMap]);
 
   const showPdfSheet = hasUploadedPdfPage && !preferDigitalView;
 
@@ -200,7 +326,7 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
             type="button"
             onClick={() => setShowIndexDrawer(true)}
             className="min-h-[40px] px-2.5 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-900/60 hover:bg-stone-100 dark:hover:bg-stone-800 flex items-center gap-2 text-stone-900 dark:text-stone-100 transition-colors cursor-pointer shrink-0"
-            title="Select Month & Page (1–24)"
+            title="Jump to any Month"
           >
             <Grid3X3 className="w-4 h-4 text-[#0F5132] dark:text-emerald-400 shrink-0" />
             <span className="text-sm font-semibold whitespace-nowrap truncate max-w-[130px] sm:max-w-none">
@@ -267,33 +393,67 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
         </div>
       </header>
 
-      {/* Full-Page Calendar Sheet Canvas */}
+      {/* Full-Page Front Calendar Sheet Canvas */}
       <main
         className="flex-1 flex flex-col justify-between p-2 sm:p-4 lg:p-6 pb-20 lg:pb-6 calendar-sheet-locked"
         onTouchStart={handleTouchStart}
         onTouchEnd={handleTouchEnd}
       >
         <div className="w-full max-w-6xl mx-auto flex-1 flex flex-col">
-          {/* Sub-bar: Page 1..24 + Front/Back Flip + Original PDF / Digital View toggle */}
+          {/* Sub-bar: Month info + User-level Search, Notes, Share + Original/Digital Switch */}
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3 px-1">
             <div className="flex items-center gap-2 text-xs text-stone-600 dark:text-stone-400">
               <Lock className="w-3.5 h-3.5 text-[#0F5132] dark:text-emerald-400 shrink-0" />
               <span className="tabular-nums font-medium">
-                Page {activePageNumber} of 24
+                {edition.monthNameEn} {year}
               </span>
               <span aria-hidden="true">·</span>
-              <span>
-                {pageSide === 'front'
-                  ? isUrdu
-                    ? 'سامنے کا صفحہ (کیلنڈر)'
-                    : 'मुख्य पृष्ठ (कैलेंडर)'
-                  : isUrdu
-                  ? 'پچھلا صفحہ (مضامین)'
-                  : 'पिछला पृष्ठ (लेख एवं जानकारी)'}
+              <span className="tabular-nums">
+                {monthIndex + 1} / 12
               </span>
+              {todayNoteCount > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowNotesModal(true)}
+                    className="font-semibold text-[#B45309] dark:text-amber-400 hover:underline cursor-pointer"
+                  >
+                    {todayNoteCount} today
+                  </button>
+                </>
+              )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSearchModal(true)}
+                className="min-h-[34px] inline-flex items-center gap-1.5 rounded-lg border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#161D19] px-2.5 text-xs font-semibold text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Search className="w-3.5 h-3.5 text-[#0F5132] dark:text-emerald-400" />
+                <span>Festivals</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowNotesModal(true)}
+                className="min-h-[34px] inline-flex items-center gap-1.5 rounded-lg border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#161D19] px-2.5 text-xs font-semibold text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Bookmark className="w-3.5 h-3.5 text-[#B45309] dark:text-amber-400" />
+                <span>Notes{userNotes.length > 0 ? ` (${userNotes.length})` : ''}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleShareDate}
+                aria-label="Share date summary"
+                className="min-h-[34px] inline-flex items-center gap-1.5 rounded-lg border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#161D19] px-2.5 text-xs font-semibold text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Share2 className="w-3.5 h-3.5 text-[#0F5132] dark:text-emerald-400" />
+                <span>{shareFeedback || 'Share Date'}</span>
+              </button>
+
               {hasUploadedPdfPage && (
                 <div className="flex items-center p-0.5 rounded-lg bg-stone-200/70 dark:bg-stone-800">
                   <button
@@ -305,7 +465,7 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
                         : 'text-stone-600 dark:text-stone-400'
                     }`}
                   >
-                    Original PDF
+                    Original
                   </button>
                   <button
                     type="button"
@@ -316,37 +476,20 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
                         : 'text-stone-600 dark:text-stone-400'
                     }`}
                   >
-                    Digital View
+                    Digital
                   </button>
                 </div>
               )}
-
-              <button
-                type="button"
-                onClick={() => setPageSide((s) => (s === 'front' ? 'back' : 'front'))}
-                className="min-h-[40px] inline-flex items-center gap-2 rounded-xl bg-[#0F5132] dark:bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#0c4228] dark:hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
-              >
-                <FlipHorizontal2 className="w-4 h-4" />
-                <span>
-                  {pageSide === 'front'
-                    ? isUrdu
-                      ? 'پچھلا صفحہ (مضامین)'
-                      : 'पिछला पृष्ठ (लेख)'
-                    : isUrdu
-                    ? 'سامنے کا صفحہ (کیلنڈر)'
-                    : 'मुख्य पृष्ठ (कैलेंडर)'}
-                </span>
-              </button>
             </div>
           </div>
 
-          {/* Main Full-Page Sheet Container */}
+          {/* Main Full-Page Front Calendar Sheet */}
           {showPdfSheet ? (
             <div className="relative flex-1 rounded-2xl bg-white dark:bg-[#161D19] border border-stone-200 dark:border-stone-800 shadow-sm overflow-hidden flex flex-col">
-              {/* Zoom Toolbar for locked PDF page (zero download!) */}
+              {/* Zoom Toolbar for view-only original page (zero download!) */}
               <div className="flex items-center justify-between px-4 py-2 border-b border-stone-200 dark:border-stone-800 bg-stone-50/80 dark:bg-stone-900/50">
                 <span className="text-xs font-medium text-stone-600 dark:text-stone-400 truncate">
-                  {activePdfMeta?.fileName} · View-only mode
+                  {isUrdu ? edition.monthNameUr : edition.monthNameHi} {year} · View-only
                 </span>
                 <div className="flex items-center gap-1">
                   <button
@@ -385,13 +528,13 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
                   <div className="my-auto py-16 text-center space-y-2">
                     <div className="w-8 h-8 border-2 border-[#0F5132] border-t-transparent rounded-full animate-spin mx-auto" />
                     <p className="text-xs font-medium text-stone-600 dark:text-stone-400">
-                      Loading Page {activePageNumber} of 24...
+                      Loading {edition.monthNameEn} {year}...
                     </p>
                   </div>
                 ) : !pdfImageUrl || imageLoadError ? (
                   <div className="my-auto py-16 text-center space-y-3">
                     <p className="text-xs font-medium text-stone-600 dark:text-stone-400">
-                      Could not load Page {activePageNumber}. Check your connection and try again.
+                      Could not load {edition.monthNameEn} {year}. Check your connection and try again.
                     </p>
                     <div className="flex items-center justify-center gap-2">
                       <button
@@ -399,7 +542,7 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
                         onClick={() => setRetryTick((t) => t + 1)}
                         className="min-h-[40px] px-4 rounded-xl bg-[#0F5132] text-white text-xs font-semibold cursor-pointer"
                       >
-                        Retry Page
+                        Retry
                       </button>
                       <button
                         type="button"
@@ -413,7 +556,7 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
                 ) : (
                   <img
                     src={pdfImageUrl}
-                    alt={`Elaan Calendar ${year} ${language === 'ur' ? 'Urdu' : 'Hindi'} Page ${activePageNumber}`}
+                    alt={`Elaan Calendar ${year} ${language === 'ur' ? 'Urdu' : 'Hindi'} ${edition.monthNameEn}`}
                     draggable={false}
                     onError={() => setImageLoadError(true)}
                     style={{
@@ -425,8 +568,8 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
                 )}
               </div>
             </div>
-          ) : pageSide === 'front' ? (
-            /* FRONT PAGE (Page 1, 3, 5 ... 23): Full-Page Monthly Calendar Sheet */
+          ) : (
+            /* DIGITAL FRONT PAGE: Full-Page Monthly Calendar Sheet */
             <section
               dir={isUrdu ? 'rtl' : 'ltr'}
               className={`flex-1 rounded-2xl bg-white dark:bg-[#161D19] border border-stone-200 dark:border-stone-800 shadow-sm overflow-hidden flex flex-col ${fontClass}`}
@@ -436,10 +579,6 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
                 <div>
                   <div className="flex items-center gap-2 text-xs text-emerald-100/90 font-sans">
                     <span>{isUrdu ? 'اعلان کیلنڈر' : 'एलान कैलेंडर'}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="tabular-nums">
-                      {isUrdu ? `صفحہ ${edition.frontPageNumber} / ٢٤` : `पृष्ठ ${edition.frontPageNumber} / 24`}
-                    </span>
                     <span aria-hidden="true">·</span>
                     <span>{edition.monthNameEn} {year}</span>
                   </div>
@@ -494,6 +633,7 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
                   const isToday = isTodayInCurrentView && cell.day === initialPos.todayDay;
                   const isSelected = selectedDay === cell.day;
                   const hasObs = cell.observances.length > 0;
+                  const dayNotes = monthNotesMap.get(cell.day) ?? [];
 
                   return (
                     <button
@@ -527,7 +667,7 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
                         </span>
                       </div>
 
-                      <div className="w-full mt-1">
+                      <div className="w-full mt-1 space-y-0.5">
                         {isToday && (
                           <span className="block text-[10px] font-semibold text-[#0F5132] dark:text-emerald-300 truncate">
                             {isUrdu ? 'آج' : 'आज'}
@@ -536,6 +676,11 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
                         {hasObs && (
                           <span className="block text-[10px] sm:text-xs font-medium text-[#B45309] dark:text-amber-300 truncate leading-tight">
                             {isUrdu ? cell.observances[0].titleUr : cell.observances[0].titleHi}
+                          </span>
+                        )}
+                        {dayNotes.length > 0 && (
+                          <span className="block text-[10px] font-semibold text-[#0F5132] dark:text-emerald-400 truncate font-sans">
+                            ★ {dayNotes[0].title}
                           </span>
                         )}
                       </div>
@@ -561,14 +706,26 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
                         {selectedDateInfo.hijri.year}
                       </span>
                     </div>
-                    <div className="text-xs sm:text-sm text-stone-700 dark:text-stone-300">
-                      {selectedDateInfo.obs.length > 0
-                        ? selectedDateInfo.obs
-                            .map((o) => (isUrdu ? o.titleUr : o.titleHi))
-                            .join(' · ')
-                        : isUrdu
-                        ? 'معمول کا دن · کوئی خصوصی تہوار درج نہیں'
-                        : 'सामान्य दिवस · कोई विशेष पर्व दर्ज नहीं'}
+                    <div className="flex flex-wrap items-center gap-3 text-xs sm:text-sm text-stone-700 dark:text-stone-300">
+                      <span>
+                        {selectedDateInfo.obs.length > 0
+                          ? selectedDateInfo.obs
+                              .map((o) => (isUrdu ? o.titleUr : o.titleHi))
+                              .join(' · ')
+                          : isUrdu
+                          ? 'معمول کا دن'
+                          : 'सामान्य दिवस'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNoteDay(selectedDay ?? 1);
+                          setShowNotesModal(true);
+                        }}
+                        className="font-sans text-xs font-semibold text-[#0F5132] dark:text-emerald-400 hover:underline cursor-pointer"
+                      >
+                        + Add Note
+                      </button>
                     </div>
                   </div>
                 )}
@@ -590,102 +747,18 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
                 </div>
               </div>
             </section>
-          ) : (
-            /* BACK PAGE (Page 2, 4, 6 ... 24): Editorial Articles & Monthly Almanac Notes */
-            <article
-              dir={isUrdu ? 'rtl' : 'ltr'}
-              className={`flex-1 rounded-2xl bg-white dark:bg-[#161D19] border border-stone-200 dark:border-stone-800 shadow-sm overflow-hidden flex flex-col ${fontClass}`}
-            >
-              {/* Back Page Editorial Header */}
-              <div className="border-b border-stone-200 dark:border-stone-800 px-5 sm:px-8 py-5 bg-stone-50/70 dark:bg-[#1A231E] flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <p className="text-xs font-medium text-[#B45309] dark:text-amber-400">
-                    {isUrdu ? edition.featuredArticle.kickerUr : edition.featuredArticle.kickerHi}
-                  </p>
-                  <p className="text-xs text-stone-500 dark:text-stone-400 font-sans mt-0.5 tabular-nums">
-                    {isUrdu ? edition.monthNameUr : edition.monthNameHi} {year} · Page{' '}
-                    {edition.backPageNumber} of 24
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 text-xs text-stone-600 dark:text-stone-400">
-                  <BookOpen className="w-4 h-4 text-[#0F5132] dark:text-emerald-400" />
-                  <span>
-                    {isUrdu ? edition.featuredArticle.authorUr : edition.featuredArticle.authorHi}
-                  </span>
-                </div>
-              </div>
-
-              {/* Two-column Editorial Layout on Desktop, Stacked on Mobile */}
-              <div className="flex-1 p-5 sm:p-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-                <div className="lg:col-span-7 space-y-5">
-                  <h2 className="text-2xl sm:text-3xl font-bold text-stone-900 dark:text-stone-100 leading-snug text-balance">
-                    {isUrdu ? edition.featuredArticle.headlineUr : edition.featuredArticle.headlineHi}
-                  </h2>
-                  <p className="text-base sm:text-lg text-stone-700 dark:text-stone-300 leading-relaxed font-medium">
-                    {isUrdu ? edition.featuredArticle.summaryUr : edition.featuredArticle.summaryHi}
-                  </p>
-
-                  <div className="pt-3 border-t border-stone-100 dark:border-stone-800 space-y-4 text-sm sm:text-base text-stone-700 dark:text-stone-300 leading-relaxed">
-                    {(isUrdu ? edition.featuredArticle.bodyUr : edition.featuredArticle.bodyHi).map(
-                      (para, i) => (
-                        <p key={i}>{para}</p>
-                      )
-                    )}
-                  </div>
-                </div>
-
-                <div className="lg:col-span-5 space-y-6">
-                  <div className="rounded-xl overflow-hidden bg-stone-100 dark:bg-stone-900 border border-stone-200 dark:border-stone-800">
-                    <img
-                      src="/src/assets/images/elaan_editorial_article_1795254040168.jpg"
-                      alt="Elaan Calendar Back Page Editorial Desk"
-                      referrerPolicy="no-referrer"
-                      className="w-full aspect-[4/3] object-cover"
-                    />
-                  </div>
-
-                  {/* Secondary Back-Page Notes */}
-                  <div className="space-y-4 pt-2">
-                    {(isUrdu ? edition.secondaryNotesUr : edition.secondaryNotesHi).map((note, idx) => (
-                      <div
-                        key={idx}
-                        className="pb-4 border-b border-stone-100 dark:border-stone-800 last:border-b-0"
-                      >
-                        <h3 className="text-sm font-bold text-[#0F5132] dark:text-emerald-400">
-                          {note.title}
-                        </h3>
-                        <p className="mt-1 text-sm text-stone-600 dark:text-stone-400 leading-relaxed">
-                          {note.detail}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={onOpenCalendarPlus}
-                    className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-[#0F5132]/30 dark:border-emerald-700/60 bg-emerald-50/60 dark:bg-emerald-950/30 px-4 py-2.5 text-sm font-semibold text-[#0F5132] dark:text-emerald-300 hover:bg-emerald-100/70 dark:hover:bg-emerald-900/40 transition-colors cursor-pointer"
-                  >
-                    <Sparkles className="w-4 h-4" />
-                    <span className="font-sans">
-                      {isUrdu ? 'Calendar Plus پر تازہ خبریں اور ویڈیوز دیکھیں' : 'Calendar Plus पर ताज़ा समाचार और वीडियो देखें'}
-                    </span>
-                  </button>
-                </div>
-              </div>
-            </article>
           )}
 
-          {/* Bottom Page Navigation Strip (Pages 1–24) */}
+          {/* Bottom Month Navigation Strip (January -> February -> ... -> December) */}
           <div className="mt-3 flex items-center justify-between gap-3 px-1">
             <button
               type="button"
-              onClick={handlePrevPage}
-              disabled={year === 2026 && activePageNumber === 1}
+              onClick={handlePrevMonth}
+              disabled={year === 2026 && monthIndex === 0}
               className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#161D19] px-3.5 py-2 text-xs sm:text-sm font-semibold text-stone-800 dark:text-stone-200 disabled:opacity-40 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors cursor-pointer disabled:cursor-not-allowed"
             >
               <ChevronLeft className="w-4 h-4" />
-              <span>Prev Page</span>
+              <span>Prev Month</span>
             </button>
 
             <button
@@ -693,23 +766,23 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
               onClick={() => setShowIndexDrawer(true)}
               className="min-h-[44px] px-3 text-xs font-medium text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-stone-100 tabular-nums cursor-pointer"
             >
-              Page {activePageNumber} / 24 · {year}
+              {edition.monthNameEn} {year} · {monthIndex + 1} / 12
             </button>
 
             <button
               type="button"
-              onClick={handleNextPage}
-              disabled={year === 2027 && activePageNumber === 24}
+              onClick={handleNextMonth}
+              disabled={year === 2027 && monthIndex === 11}
               className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#161D19] px-3.5 py-2 text-xs sm:text-sm font-semibold text-stone-800 dark:text-stone-200 disabled:opacity-40 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors cursor-pointer disabled:cursor-not-allowed"
             >
-              <span>Next Page</span>
+              <span>Next Month</span>
               <ChevronRight className="w-4 h-4" />
             </button>
           </div>
         </div>
       </main>
 
-      {/* Month & 24-Page Index Jump Sheet */}
+      {/* Month Jump Sheet (12 Front Calendar Months) */}
       {showIndexDrawer && (
         <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm p-0 sm:p-4">
           <div className="w-full sm:max-w-xl rounded-t-3xl sm:rounded-2xl bg-white dark:bg-[#18201C] border border-stone-200 dark:border-stone-800 shadow-2xl max-h-[85dvh] flex flex-col">
@@ -717,10 +790,10 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
             <div className="flex items-center justify-between px-5 py-4 border-b border-stone-200 dark:border-stone-800">
               <div>
                 <h3 className="text-base font-bold text-stone-900 dark:text-stone-100">
-                  Elaan Calendar {year} · 24-Page Index
+                  Elaan Calendar {year} · All 12 Months
                 </h3>
                 <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
-                  Jump directly to any Month Front Page or Back Article Page
+                  Tap any month to open its full calendar sheet
                 </p>
               </div>
               <button
@@ -733,57 +806,245 @@ export const FullPageCalendar: React.FC<FullPageCalendarProps> = ({
               </button>
             </div>
 
-            <div className="p-4 sm:p-5 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="p-4 sm:p-5 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 gap-2.5">
               {MONTH_NAMES.map((m, idx) => {
-                const frontPage = idx * 2 + 1;
-                const backPage = idx * 2 + 2;
                 const isCurrent = idx === monthIndex;
                 return (
-                  <div
+                  <button
                     key={m.en}
-                    className={`rounded-xl border p-3 transition-colors ${
+                    type="button"
+                    onClick={() => {
+                      setMonthIndex(idx);
+                      setSelectedDay(null);
+                      setShowIndexDrawer(false);
+                    }}
+                    className={`rounded-xl border p-3 text-start transition-colors cursor-pointer min-h-[72px] flex flex-col justify-between ${
                       isCurrent
-                        ? 'border-[#0F5132] dark:border-emerald-500 bg-emerald-50/50 dark:bg-emerald-950/30'
-                        : 'border-stone-200 dark:border-stone-800'
+                        ? 'border-[#0F5132] dark:border-emerald-500 bg-[#0F5132] text-white dark:bg-emerald-600'
+                        : 'border-stone-200 dark:border-stone-800 bg-stone-50/70 dark:bg-stone-900/40 hover:border-[#0F5132]/50 text-stone-900 dark:text-stone-100'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2 mb-2">
-                      <span className={`font-semibold text-sm text-stone-900 dark:text-stone-100 ${fontClass}`}>
+                    <div className="flex items-center justify-between gap-1 text-xs opacity-80">
+                      <span className="tabular-nums font-medium">{idx + 1}</span>
+                      <CalendarIcon className="w-3.5 h-3.5" />
+                    </div>
+                    <div>
+                      <p className={`font-bold text-sm leading-tight ${fontClass}`}>
                         {isUrdu ? m.ur : m.hi}
-                      </span>
-                      <span className="text-xs text-stone-500 dark:text-stone-400">
+                      </p>
+                      <p className={`text-[11px] mt-0.5 ${isCurrent ? 'text-emerald-100' : 'text-stone-500 dark:text-stone-400'}`}>
                         {m.en}
-                      </span>
+                      </p>
                     </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMonthIndex(idx);
-                          setPageSide('front');
-                          setShowIndexDrawer(false);
-                        }}
-                        className="min-h-[38px] rounded-lg bg-stone-100 dark:bg-stone-800 hover:bg-[#0F5132] hover:text-white dark:hover:bg-emerald-600 text-xs font-medium text-stone-800 dark:text-stone-200 transition-colors tabular-nums cursor-pointer"
-                      >
-                        <CalendarIcon className="w-3.5 h-3.5 inline mr-1" />
-                        Front · P.{frontPage}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMonthIndex(idx);
-                          setPageSide('back');
-                          setShowIndexDrawer(false);
-                        }}
-                        className="min-h-[38px] rounded-lg bg-stone-100 dark:bg-stone-800 hover:bg-[#B45309] hover:text-white dark:hover:bg-amber-600 text-xs font-medium text-stone-800 dark:text-stone-200 transition-colors tabular-nums cursor-pointer"
-                      >
-                        <BookOpen className="w-3.5 h-3.5 inline mr-1" />
-                        Back · P.{backPage}
-                      </button>
-                    </div>
-                  </div>
+                  </button>
                 );
               })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* User-Level Festival & Date Search Modal */}
+      {showSearchModal && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm p-0 sm:p-4">
+          <div className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-white dark:bg-[#18201C] border border-stone-200 dark:border-stone-800 shadow-2xl max-h-[85dvh] flex flex-col">
+            <div className="w-10 h-1.5 bg-stone-300 dark:bg-stone-700 rounded-full mx-auto mt-3 sm:hidden" />
+            <div className="flex items-center justify-between px-5 py-4 border-b border-stone-200 dark:border-stone-800">
+              <div>
+                <h3 className="text-base font-bold text-stone-900 dark:text-stone-100">
+                  Search Festivals &amp; Key Dates
+                </h3>
+                <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
+                  2026 &amp; 2027 Islamic, national &amp; community observances
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSearchModal(false)}
+                aria-label="Close search"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-stone-500 hover:bg-stone-100 dark:hover:bg-stone-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 border-b border-stone-100 dark:border-stone-800">
+              <input
+                type="search"
+                autoFocus
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search Eid, Ramadan, Diwali, January, ईद, رمضان..."
+                className="w-full min-h-[42px] rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-900 px-3.5 text-sm text-stone-900 dark:text-stone-100"
+              />
+            </div>
+
+            <div className="p-4 overflow-y-auto divide-y divide-stone-100 dark:divide-stone-800">
+              {searchResults.length === 0 ? (
+                <p className="py-8 text-center text-xs text-stone-500 dark:text-stone-400">
+                  No matching dates or festivals found.
+                </p>
+              ) : (
+                searchResults.map((res, idx) => (
+                  <button
+                    key={`${res.year}-${res.monthIndex}-${res.day}-${idx}`}
+                    type="button"
+                    onClick={() => {
+                      setYear(res.year);
+                      setMonthIndex(res.monthIndex);
+                      setSelectedDay(res.day);
+                      setShowSearchModal(false);
+                    }}
+                    className="w-full py-3 px-2 flex items-center justify-between gap-3 text-start hover:bg-stone-50 dark:hover:bg-stone-800/60 rounded-lg cursor-pointer"
+                  >
+                    <div className="min-w-0">
+                      <p className={`text-sm font-semibold text-stone-900 dark:text-stone-100 truncate ${fontClass}`}>
+                        {isUrdu ? res.titleUr : res.titleHi}
+                      </p>
+                      <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
+                        {res.titleEn}
+                      </p>
+                    </div>
+                    <span className="text-xs font-semibold tabular-nums text-[#0F5132] dark:text-emerald-400 whitespace-nowrap shrink-0">
+                      {res.day} {res.monthLabel}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* User-Level Personal Notes & Reminders Drawer */}
+      {showNotesModal && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm p-0 sm:p-4">
+          <div className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl bg-white dark:bg-[#18201C] border border-stone-200 dark:border-stone-800 shadow-2xl max-h-[85dvh] flex flex-col">
+            <div className="w-10 h-1.5 bg-stone-300 dark:bg-stone-700 rounded-full mx-auto mt-3 sm:hidden" />
+            <div className="flex items-center justify-between px-5 py-4 border-b border-stone-200 dark:border-stone-800">
+              <div>
+                <h3 className="text-base font-bold text-stone-900 dark:text-stone-100">
+                  My Notes &amp; Date Reminders
+                </h3>
+                <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
+                  Saved privately on this device for {edition.monthNameEn} {year}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNotesModal(false)}
+                aria-label="Close notes"
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-stone-500 hover:bg-stone-100 dark:hover:bg-stone-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={handleAddNoteSubmit}
+              className="p-4 border-b border-stone-100 dark:border-stone-800 space-y-3"
+            >
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 dark:text-stone-400 mb-1">
+                    Day ({edition.monthNameEn} {year})
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={new Date(year, monthIndex + 1, 0).getDate()}
+                    value={noteDay}
+                    onChange={(e) => setNoteDay(Number(e.target.value) || 1)}
+                    className="w-full min-h-[40px] rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-900 px-3 text-sm tabular-nums text-stone-900 dark:text-stone-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-stone-600 dark:text-stone-400 mb-1">
+                    Category
+                  </label>
+                  <select
+                    value={noteTag}
+                    onChange={(e) => setNoteTag(e.target.value as NoteTag)}
+                    className="w-full min-h-[40px] rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-900 px-3 text-sm text-stone-900 dark:text-stone-100"
+                  >
+                    {(Object.keys(NOTE_TAG_LABELS) as NoteTag[]).map((k) => (
+                      <option key={k} value={k}>
+                        {NOTE_TAG_LABELS[k].en}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  required
+                  maxLength={120}
+                  value={noteTitle}
+                  onChange={(e) => setNoteTitle(e.target.value)}
+                  placeholder="Write a personal reminder..."
+                  className="flex-1 min-h-[42px] rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-stone-900 px-3 text-sm text-stone-900 dark:text-stone-100"
+                />
+                <button
+                  type="submit"
+                  className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl bg-[#0F5132] dark:bg-emerald-600 px-4 text-xs font-semibold text-white hover:bg-[#0c4228] cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Save</span>
+                </button>
+              </div>
+            </form>
+
+            <div className="p-4 overflow-y-auto divide-y divide-stone-100 dark:divide-stone-800">
+              {userNotes.length === 0 ? (
+                <p className="py-8 text-center text-xs text-stone-500 dark:text-stone-400">
+                  No personal notes yet. Add a reminder for any date above.
+                </p>
+              ) : (
+                userNotes.map((note) => {
+                  const [yStr, mStr, dStr] = note.dateKey.split('-');
+                  const yNum = Number(yStr);
+                  const mIdx = Number(mStr) - 1;
+                  const dNum = Number(dStr);
+                  const monthEn = MONTH_NAMES[mIdx]?.en ?? mStr;
+
+                  return (
+                    <div
+                      key={note.id}
+                      className="py-3 flex items-center justify-between gap-3"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (yNum === 2026 || yNum === 2027) {
+                            setYear(yNum);
+                            setMonthIndex(Math.max(0, Math.min(11, mIdx)));
+                            setSelectedDay(dNum);
+                            setShowNotesModal(false);
+                          }
+                        }}
+                        className="text-start min-w-0 flex-1 cursor-pointer"
+                      >
+                        <p className="text-sm font-semibold text-stone-900 dark:text-stone-100 truncate">
+                          {note.title}
+                        </p>
+                        <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5 tabular-nums">
+                          {dNum} {monthEn} {yNum} · {NOTE_TAG_LABELS[note.tag]?.en ?? 'Personal'}
+                        </p>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteUserNote(note.id)}
+                        aria-label={`Delete note ${note.title}`}
+                        className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </div>
         </div>

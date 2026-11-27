@@ -200,7 +200,7 @@ export const CalendarPlusHome: React.FC<CalendarPlusHomeProps> = ({
               </h2>
               <p className="text-sm text-stone-200 font-sans">
                 {isUrdu ? monthNames.ur : monthNames.hi} {pos.year} ·{' '}
-                {isUrdu ? '۲۴ صفحات کا ہندی و اردو کیلنڈر' : '24 पृष्ठों का हिंदी एवं उर्दू कैलेंडर'}
+                {isUrdu ? '۱۲ ماہ کا ہندی و اردو کیلنڈر' : '12 माह का हिंदी एवं उर्दू कैलेंडर'}
               </p>
             </div>
 

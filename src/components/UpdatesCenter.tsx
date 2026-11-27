@@ -20,11 +20,12 @@ interface UpdatesCenterProps {
   isRefreshing: boolean;
   lastCheckedAt: string | null;
   notificationPermission: NotificationPermission | 'unsupported';
+  isAdminAuthenticated: boolean;
   onRequestNotificationPermission: () => void;
   onRefreshFeeds: () => void;
   onMarkAllRead: () => void;
   onMarkItemRead: (id: string) => void;
-  onPublishCustomNotice: (platform: SocialPlatform, title: string, excerpt: string, url: string) => void;
+  onPublishCustomNotice: (platform: SocialPlatform, title: string, excerpt: string, url: string) => Promise<void>;
 }
 
 const ICONS: Record<SocialPlatform, React.ComponentType<{ className?: string }>> = {
@@ -47,6 +48,7 @@ export const UpdatesCenter: React.FC<UpdatesCenterProps> = ({
   isRefreshing,
   lastCheckedAt,
   notificationPermission,
+  isAdminAuthenticated,
   onRequestNotificationPermission,
   onRefreshFeeds,
   onMarkAllRead,
@@ -58,19 +60,25 @@ export const UpdatesCenter: React.FC<UpdatesCenterProps> = ({
   const [noticeTitle, setNoticeTitle] = useState('');
   const [noticeExcerpt, setNoticeExcerpt] = useState('');
   const [noticeUrl, setNoticeUrl] = useState('https://www.instagram.com/elaannews/');
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const handleSubmitNotice = (e: React.FormEvent) => {
+  const handleSubmitNotice = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!noticeTitle.trim()) return;
-    onPublishCustomNotice(
-      noticePlatform,
-      noticeTitle.trim(),
-      noticeExcerpt.trim() || 'New post added to Elaan official channel.',
-      noticeUrl.trim() || 'https://elaannews.com'
-    );
-    setNoticeTitle('');
-    setNoticeExcerpt('');
-    setShowComposer(false);
+    if (!noticeTitle.trim() || !isAdminAuthenticated || isSubmitting) return;
+    setIsSubmitting(true);
+    try {
+      await onPublishCustomNotice(
+        noticePlatform,
+        noticeTitle.trim(),
+        noticeExcerpt.trim() || 'New post added to Elaan official channel.',
+        noticeUrl.trim() || 'https://elaannews.com'
+      );
+      setNoticeTitle('');
+      setNoticeExcerpt('');
+      setShowComposer(false);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -136,7 +144,7 @@ export const UpdatesCenter: React.FC<UpdatesCenterProps> = ({
           </div>
         )}
 
-        {/* Sync Meta & Publisher Quick-Broadcast */}
+        {/* Sync Meta & Admin-Only Quick-Broadcast */}
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-stone-500 dark:text-stone-400">
           <span>
             {lastCheckedAt
@@ -146,17 +154,19 @@ export const UpdatesCenter: React.FC<UpdatesCenterProps> = ({
                 })}`
               : 'Ready to check live channels'}
           </span>
-          <button
-            type="button"
-            onClick={() => setShowComposer((s) => !s)}
-            className="inline-flex items-center gap-1.5 font-semibold text-[#0F5132] dark:text-emerald-400 hover:underline cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Post Channel Alert</span>
-          </button>
+          {isAdminAuthenticated && (
+            <button
+              type="button"
+              onClick={() => setShowComposer((s) => !s)}
+              className="inline-flex items-center gap-1.5 font-semibold text-[#0F5132] dark:text-emerald-400 hover:underline cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Post Channel Alert</span>
+            </button>
+          )}
         </div>
 
-        {showComposer && (
+        {isAdminAuthenticated && showComposer && (
           <form
             onSubmit={handleSubmitNotice}
             className="rounded-2xl bg-white dark:bg-[#161D19] border border-stone-200 dark:border-stone-800 p-4 sm:p-5 space-y-3.5"
